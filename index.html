@@ -2739,7 +2739,7 @@ function currentProgressions() {
 }
 
 function buildProgressionPlayer(keyData) {
-  progPlayerState = { mode: 'major', selected: 0, step: -1 };
+  progPlayerState = { mode: 'major', selected: 0, step: -1, voiceLeading: false };
   progPlayerState._keyData = keyData || null;
 
   const wrap = document.createElement('div');
@@ -2753,6 +2753,12 @@ function buildProgressionPlayer(keyData) {
       <button class="scale-tab" data-mode="harmonic" id="progTabHarmonic" onclick="progSetMode('harmonic')">A Harmonic Minor</button>
     </div>
     <div class="prog-selector" id="progSelector"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.8rem;flex-wrap:wrap;gap:0.5rem;">
+      <div style="font-size:0.65rem;letter-spacing:0.1em;text-transform:uppercase;color:var(--text-dim);">Chord View</div>
+      <button class="ext-btn" id="progVLBtn" onclick="progToggleVoiceLeading()" style="display:flex;align-items:center;gap:0.4rem;">
+        <span id="progVLIcon">○</span> Smooth Voice Leading
+      </button>
+    </div>
     <div class="prog-chord-row" id="progChordRow"></div>
     <div class="prog-info-panel" id="progInfoPanel">
       <div class="prog-info-none">Tap a chord to see its function in this progression.</div>
@@ -2825,11 +2831,124 @@ function renderProgSelector() {
 function selectProgression(i) {
   progPlayerState.selected = i;
   progPlayerState.step = -1;
+  progPlayerState.voiceLeading = false;
+  const btn = document.getElementById('progVLBtn');
+  const icon = document.getElementById('progVLIcon');
+  if (btn) btn.classList.remove('active');
+  if (icon) icon.textContent = '○';
   renderProgSelector();
   renderProgChords();
   renderProgContext();
   const panel = document.getElementById('progInfoPanel');
   if (panel) panel.innerHTML = `<div class="prog-info-none">Tap a chord to see its function in this progression.</div>`;
+}
+
+function progToggleVoiceLeading() {
+  progPlayerState.voiceLeading = !progPlayerState.voiceLeading;
+  progPlayerState.step = -1;
+  const btn = document.getElementById('progVLBtn');
+  const icon = document.getElementById('progVLIcon');
+  if (btn) btn.classList.toggle('active', progPlayerState.voiceLeading);
+  if (icon) icon.textContent = progPlayerState.voiceLeading ? '●' : '○';
+  renderProgChords();
+  const panel = document.getElementById('progInfoPanel');
+  if (panel) panel.innerHTML = `<div class="prog-info-none">Tap a chord to see its function in this progression.</div>`;
+}
+
+// Voice leading algorithm
+// Given a chord (array of note names) and the previous chord's voiced notes,
+// find the inversion of the new chord that minimises total semitone movement.
+const NOTE_ORDER = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const NOTE_ALIASES = { 'Db':'C#','Eb':'D#','Fb':'E','Gb':'F#','Ab':'G#','Bb':'A#','Cb':'B','E#':'F','B#':'C','A#':'A#','D#':'D#','G#':'G#','C#':'C#','F#':'F#','F##':'G','A##':'B','E##':'F#' };
+
+function noteToMidi(name, octave) {
+  const clean = NOTE_ALIASES[name] || name;
+  const idx = NOTE_ORDER.indexOf(clean);
+  if (idx === -1) return 60; // fallback
+  return (octave + 1) * 12 + idx;
+}
+
+function chordNamesToMidi(names, baseOctave) {
+  // Assign octaves starting from baseOctave, ensuring ascending order
+  const result = [];
+  let oct = baseOctave;
+  for (let i = 0; i < names.length; i++) {
+    const clean = NOTE_ALIASES[names[i]] || names[i];
+    const idx = NOTE_ORDER.indexOf(clean);
+    if (i > 0) {
+      const prevIdx = NOTE_ORDER.indexOf(NOTE_ALIASES[names[i-1]] || names[i-1]);
+      if (idx <= prevIdx) oct++;
+    }
+    result.push({ name: names[i], midi: (oct + 1) * 12 + idx });
+  }
+  return result;
+}
+
+function getInversions(noteNames) {
+  // Returns all 3 inversions (for triads) with names
+  const inv = [
+    { notes: noteNames, label: 'Root Position' },
+    { notes: [noteNames[1], noteNames[2], noteNames[0]], label: '1st Inversion' },
+    { notes: [noteNames[2], noteNames[0], noteNames[1]], label: '2nd Inversion' },
+  ];
+  return inv;
+}
+
+function totalVoiceMovement(prevMidis, nextNotes, baseOctave) {
+  const nextMidis = chordNamesToMidi(nextNotes, baseOctave);
+  let total = 0;
+  for (let i = 0; i < Math.min(prevMidis.length, nextMidis.length); i++) {
+    total += Math.abs(prevMidis[i].midi - nextMidis[i].midi);
+  }
+  return { total, nextMidis };
+}
+
+function computeVoiceLeading(prog) {
+  // For each chord, find the best inversion given the previous chord's position
+  const result = [];
+  let prevMidis = null;
+
+  prog.chords.forEach((roman, i) => {
+    const noteStr = prog.notes[i]; // e.g. "C – E – G"
+    const noteNames = noteStr.split(' – ').map(n => n.trim());
+    const inversions = getInversions(noteNames);
+
+    if (i === 0) {
+      // First chord always root position
+      const midis = chordNamesToMidi(noteNames, 3);
+      result.push({
+        roman, quality: prog.quality[i], name: prog.names[i],
+        notes: noteNames, label: 'Root Position',
+        noteStr: noteNames.join(' – '),
+      });
+      prevMidis = midis;
+      return;
+    }
+
+    // Try all inversions across two octave positions, pick lowest total movement
+    let bestLabel = 'Root Position', bestNotes = noteNames, bestTotal = Infinity, bestMidis = null;
+
+    for (const inv of inversions) {
+      for (const oct of [2, 3, 4]) {
+        const { total, nextMidis } = totalVoiceMovement(prevMidis, inv.notes, oct);
+        if (total < bestTotal) {
+          bestTotal = total;
+          bestLabel = inv.label;
+          bestNotes = inv.notes;
+          bestMidis = nextMidis;
+        }
+      }
+    }
+
+    result.push({
+      roman, quality: prog.quality[i], name: prog.names[i],
+      notes: bestNotes, label: bestLabel,
+      noteStr: bestNotes.join(' – '),
+    });
+    prevMidis = bestMidis;
+  });
+
+  return result;
 }
 
 function renderProgChords() {
@@ -2838,14 +2957,23 @@ function renderProgChords() {
   const prog = currentProgressions()[progPlayerState.selected];
   row.innerHTML = '';
 
+  // Compute voiced chords if toggle is on
+  const voiced = progPlayerState.voiceLeading ? computeVoiceLeading(prog) : null;
+
   prog.chords.forEach((roman, i) => {
+    const vd = voiced ? voiced[i] : null;
+    const displayName = vd && vd.label !== 'Root Position'
+      ? `${prog.names[i]} (${vd.label})`
+      : prog.names[i];
+    const displayNotes = vd ? vd.noteStr : prog.notes[i];
+
     const block = document.createElement('div');
     block.className = `prog-chord-block ${prog.quality[i]}${progPlayerState.step === i ? ' active' : ''}`;
     block.onclick = () => selectStep(i);
     block.innerHTML = `
       <div class="prog-chord-roman">${roman}</div>
-      <div class="prog-chord-name">${prog.names[i]}</div>
-      <div class="prog-chord-notes">${prog.notes[i]}</div>
+      <div class="prog-chord-name">${displayName}</div>
+      <div class="prog-chord-notes">${displayNotes}</div>
     `;
     row.appendChild(block);
 
@@ -2875,16 +3003,31 @@ function renderProgInfo() {
   }
 
   const qualityColor = prog.quality[i] === 'major' ? 'var(--gold)' : prog.quality[i] === 'minor' ? '#7ab0d8' : '#c07070';
-  const notePills = prog.notes[i].split(' – ').map(n =>
+
+  // Use voiced notes if voice leading is active
+  const voiced = progPlayerState.voiceLeading ? computeVoiceLeading(prog) : null;
+  const vd = voiced ? voiced[i] : null;
+  const displayNotes = vd ? vd.noteStr : prog.notes[i];
+  const invLabel = vd && vd.label !== 'Root Position' ? vd.label : null;
+  const displayName = invLabel ? `${prog.names[i]} (${invLabel})` : prog.names[i];
+
+  const notePills = displayNotes.split(' – ').map(n =>
     `<span style="border-color:${qualityColor};color:${qualityColor}">${n}</span>`
   ).join('');
+
+  const vlNote = progPlayerState.voiceLeading && invLabel
+    ? `<div style="font-size:0.7rem;color:var(--text-dim);margin-top:0.4rem;font-style:italic;font-family:'Cormorant Garamond',serif;">Voiced as <strong style="color:var(--text-mid)">${invLabel}</strong> to minimise hand movement from the previous chord.</div>`
+    : progPlayerState.voiceLeading && i === 0
+    ? `<div style="font-size:0.7rem;color:var(--text-dim);margin-top:0.4rem;font-style:italic;font-family:'Cormorant Garamond',serif;">Starting chord — <strong style="color:var(--text-mid)">Root Position</strong>. Subsequent chords voiced for minimal movement.</div>`
+    : '';
 
   panel.innerHTML = `
     <div class="prog-info-main">
       <span class="prog-info-roman" style="color:${qualityColor}">${prog.chords[i]}</span>
-      <span class="prog-info-name">${prog.names[i]}</span>
+      <span class="prog-info-name">${displayName}</span>
     </div>
     <div class="prog-info-notes">${notePills}</div>
+    ${vlNote}
     <div class="prog-info-function">${prog.functions[i]}</div>
   `;
 }
@@ -2904,57 +3047,144 @@ function renderProgContext() {
 
 // ── Layer 4: Arpeggio & Voicing ──────────────────
 
+const ARPEGGIO_TIERS = ['basic', 'intermediate', 'advanced'];
+const ARPEGGIO_TIER_LABELS = { basic: 'Basic', intermediate: 'Intermediate', advanced: 'Advanced' };
+
+// noteNames index map: 0=root, 1=third, 2=fifth, 3=octave, 4=tenth(3rd up octave)
+// spread uses noteNamesSpread: 0=root, 1=fifth, 2=tenth
+
 const ARPEGGIO_DATA = {
   major: {
     tabClass: 'active-major-tab',
     chord: 'C Major',
     quality: 'major',
-    why: `An arpeggio breaks a chord into individual notes played in sequence rather than simultaneously. Where a block chord fills space all at once, an arpeggio creates <strong>movement and texture</strong> — it's the same harmony, expressed through time. The patterns below are the building blocks of virtually every accompaniment style you'll encounter.`,
-    // noteNames: [root, third, fifth, octave] — indices 0,1,2,3
+    why: `An arpeggio breaks a chord into individual notes played in sequence rather than simultaneously. <strong>Start with the basic patterns and only move up when each feels completely natural.</strong> The goal is automatic muscle memory — the pattern should play itself while your mind stays on the music.`,
     noteNames: ['C','E','G','C\''],
     noteNamesSpread: ['C','G','E\''],
-    patterns: [
-      { id: '1-3-5-8',   notes: [0,1,2,3], label: '1 – 3 – 5 – 8',   desc: 'Root position ascending. The most natural, stable pattern.' },
-      { id: '1-5-3-8',   notes: [0,2,1,3], label: '1 – 5 – 3 – 8',   desc: 'Adds a leap to the 5th first — slightly more open than root ascending.' },
-      { id: '1-3-5-3',   notes: [0,1,2,1], label: '1 – 3 – 5 – 3',   desc: 'Turns back on itself. Creates a rocking, wave-like motion.' },
-      { id: '1-5-8-5',   notes: [0,2,3,2], label: '1 – 5 – 8 – 5',   desc: 'Rolling pattern — omits the third entirely. Open, sparse sound.' },
-      { id: '1-5-10',    notes: [0,1,2],   label: '1 – 5 – 10',       desc: 'Spread voicing across a 10th. Wider, more pianistic feel.', spread: true },
-    ],
+    noteNamesTenth: ['C','E','G','C\'','E\''],
+    patterns: {
+      basic: [
+        { id:'1-5-1',     notes:[0,2,0],         label:'1 – 5 – 1',         desc:'Root and fifth alternating back to root. The simplest possible arpeggio — establishes the bass note and implies the chord.' },
+        { id:'1-3-5',     notes:[0,1,2],         label:'1 – 3 – 5',         desc:'Ascending triad only, no octave. Clean and minimal — a good first shape to get under the fingers.' },
+        { id:'1-3-1-5-1', notes:[0,1,0,2,0],     label:'1 – 3 – 1 – 5 – 1', desc:'Rocking around the root — root acts as an anchor between each chord tone. Creates a gentle oscillating movement.' },
+        { id:'1-2-3-5',   notes:[0,1,1,2],       label:'1 – 2 – 3 – 5',     desc:'Stepwise into the chord. Note: the 2nd (D in C Major) is a passing tone — not a chord member, but creates smooth motion into the third.', hasPassing: true },
+        { id:'1-3-5-3',   notes:[0,1,2,1],       label:'1 – 3 – 5 – 3',     desc:'Ascending then back to the third. Creates a rocking, wave-like motion — very common in classical accompaniment.' },
+      ],
+      intermediate: [
+        { id:'1-3-5-8',     notes:[0,1,2,3],       label:'1 – 3 – 5 – 8',     desc:'Root position ascending to the octave. The most natural, complete arpeggio pattern.' },
+        { id:'1-5-3-8',     notes:[0,2,1,3],       label:'1 – 5 – 3 – 8',     desc:'Leap to the fifth first, then third, then octave. More open and spread than straight ascending.' },
+        { id:'1-5-8-5',     notes:[0,2,3,2],       label:'1 – 5 – 8 – 5',     desc:'Root to fifth to octave and back. Omits the third entirely — open and resonant, very effective in the left hand.' },
+        { id:'1-3-5-8-5-3', notes:[0,1,2,3,2,1],   label:'1 – 3 – 5 – 8 – 5 – 3', desc:'Full ascending then descending. Continuous flowing movement — practise this until the direction change feels seamless.' },
+        { id:'1-5-1-3-5-8', notes:[0,2,0,1,2,3],   label:'1 – 5 – 1 – 3 – 5 – 8', desc:'Starts with a fifth leap then builds upward with a root anchor. Creates a sense of gathering momentum.' },
+      ],
+      advanced: [
+        { id:'1-5-10',        notes:[0,1,2],         label:'1 – 5 – 10',         desc:'Spread voicing across a 10th. The third appears an octave higher than expected — wide, warm and very pianistic.', spread: true },
+        { id:'1-3-5-8-10',    notes:[0,1,2,3,4],     label:'1 – 3 – 5 – 8 – 10', desc:'Full run to the tenth. Requires a position shift — the hand must move up during the pattern. Technically demanding.', tenth: true },
+        { id:'8-5-3-1',       notes:[3,2,1,0],       label:'8 – 5 – 3 – 1',      desc:'Fully descending from the octave. Forces different fingering thinking — the thumb arrives at the root rather than leaving from it.' },
+        { id:'1-5-8-5-3-1',   notes:[0,2,3,2,1,0],   label:'1 – 5 – 8 – 5 – 3 – 1', desc:'Full ascending and descending through fifth only (no third on the way up). Creates an arching shape with a clear peak at the octave.' },
+        { id:'1-3-5-3-1-5-8', notes:[0,1,2,1,0,2,3], label:'1 – 3 – 5 – 3 – 1 – 5 – 8', desc:'Compound pattern with a direction change mid-phrase. Advanced — the mind must hold the overall shape while executing the turn.' },
+      ],
+    },
   },
   natural: {
     tabClass: 'active-minor-tab',
     chord: 'A Minor',
     quality: 'minor',
-    why: `The same arpeggio patterns apply to minor chords — the shapes are identical, only the notes change. A Minor (A C E) has a darker, more melancholic character than C Major. Notice how the same 1–3–5–8 pattern feels completely different emotionally just from the minor third.`,
+    why: `The same tier structure applies in minor — start basic, build up. <strong>A Minor has a distinctively darker quality</strong> that changes the emotional feel of every pattern. The minor third (C) is the defining note — notice how it colours each shape differently from the major versions.`,
     noteNames: ['A','C','E','A\''],
     noteNamesSpread: ['A','E','C\''],
-    patterns: [
-      { id: '1-3-5-8',   notes: [0,1,2,3], label: '1 – 3 – 5 – 8',   desc: 'Root position ascending. The minor third gives it an immediately darker quality.' },
-      { id: '1-5-3-8',   notes: [0,2,1,3], label: '1 – 5 – 3 – 8',   desc: 'The leap to the 5th first — equally open in minor.' },
-      { id: '1-3-5-3',   notes: [0,1,2,1], label: '1 – 3 – 5 – 3',   desc: 'Rocking wave pattern. Very common in minor key accompaniments.' },
-      { id: '1-5-8-5',   notes: [0,2,3,2], label: '1 – 5 – 8 – 5',   desc: 'Rolling open pattern. Omits the minor third — neutral and resonant.' },
-      { id: '1-5-10',    notes: [0,1,2],   label: '1 – 5 – 10',       desc: 'Spread minor voicing. Wide and expressive.', spread: true },
-    ],
+    noteNamesTenth: ['A','C','E','A\'','C\''],
+    patterns: {
+      basic: [
+        { id:'1-5-1',     notes:[0,2,0],         label:'1 – 5 – 1',         desc:'Root and fifth on A Minor. The open fifth without the third is ambiguous — neither clearly major nor minor. Haunting quality.' },
+        { id:'1-3-5',     notes:[0,1,2],         label:'1 – 3 – 5',         desc:'Ascending A Minor triad. The C (minor third) immediately establishes the dark character.' },
+        { id:'1-3-1-5-1', notes:[0,1,0,2,0],     label:'1 – 3 – 1 – 5 – 1', desc:'Rocking around the A root. The minor third anchoring creates a restless, unsettled quality.' },
+        { id:'1-2-3-5',   notes:[0,1,1,2],       label:'1 – 2 – 3 – 5',     desc:'Stepwise into A Minor. B is the passing tone — in minor this step feels slightly more tense than in major.', hasPassing: true },
+        { id:'1-3-5-3',   notes:[0,1,2,1],       label:'1 – 3 – 5 – 3',     desc:'Wave pattern on A Minor. Landing on C (minor third) twice gives it a melancholic, recurring character.' },
+      ],
+      intermediate: [
+        { id:'1-3-5-8',     notes:[0,1,2,3],       label:'1 – 3 – 5 – 8',     desc:'A C E A ascending. The minor quality carries through — same shape as major, completely different emotional content.' },
+        { id:'1-5-3-8',     notes:[0,2,1,3],       label:'1 – 5 – 3 – 8',     desc:'Leap to E first, then C. The minor third arrives after the fifth — slightly delayed emotional colour.' },
+        { id:'1-5-8-5',     notes:[0,2,3,2],       label:'1 – 5 – 8 – 5',     desc:'Open rolling pattern on A Minor. Omits the minor third entirely — neutral and resonant.' },
+        { id:'1-3-5-8-5-3', notes:[0,1,2,3,2,1],   label:'1 – 3 – 5 – 8 – 5 – 3', desc:'Full wave on A Minor. The descent back through C gives it a sighing, expressive quality.' },
+        { id:'1-5-1-3-5-8', notes:[0,2,0,1,2,3],   label:'1 – 5 – 1 – 3 – 5 – 8', desc:'Building upward with A as anchor. The minor third (C) appears relatively late — creates a sense of arriving at the darker note.' },
+      ],
+      advanced: [
+        { id:'1-5-10',        notes:[0,1,2],         label:'1 – 5 – 10',         desc:'Spread A minor voicing. C appears at the top — the minor third in the high register has a particularly poignant quality.', spread: true },
+        { id:'1-3-5-8-10',    notes:[0,1,2,3,4],     label:'1 – 3 – 5 – 8 – 10', desc:'Full run to the tenth on A Minor. Technically demanding — the position shift must be smooth.', tenth: true },
+        { id:'8-5-3-1',       notes:[3,2,1,0],       label:'8 – 5 – 3 – 1',      desc:'Descending A C E A. The minor descent has a particularly mournful quality — very effective as a closing gesture.' },
+        { id:'1-5-8-5-3-1',   notes:[0,2,3,2,1,0],   label:'1 – 5 – 8 – 5 – 3 – 1', desc:'Full arch on A Minor through fifth only (no third ascending). The C arrives on the way down — an expressive choice.' },
+        { id:'1-3-5-3-1-5-8', notes:[0,1,2,1,0,2,3], label:'1 – 3 – 5 – 3 – 1 – 5 – 8', desc:'Compound pattern in A Minor. The direction change mid-phrase is particularly effective in minor — creates a searching quality.' },
+      ],
+    },
   },
   harmonic: {
     tabClass: 'active-harmonic-tab',
     chord: 'E Major (V)',
     quality: 'major',
-    why: `In harmonic minor, the dominant V chord (E Major) is the most important chord to arpeggiate confidently — it's where the tension of the raised 7th lives. The G# in these voicings is the leading tone that pulls back to A. Practise these patterns over the V chord so the resolution to i becomes instinctive.`,
+    why: `In harmonic minor the dominant V chord (E Major) is where the tension lives — the G# is the leading tone. <strong>Arpeggiate this chord fluently and the resolution to A Minor becomes instinctive.</strong> Every pattern here should be practised with the i chord (A Minor) immediately after — hear the tension and release.`,
     noteNames: ['E','G#','B','E\''],
     noteNamesSpread: ['E','B','G#\''],
-    patterns: [
-      { id: '1-3-5-8',   notes: [0,1,2,3], label: '1 – 3 – 5 – 8',   desc: 'E G# B E ascending. The G# is unmistakably tense — it wants to resolve.' },
-      { id: '1-5-3-8',   notes: [0,2,1,3], label: '1 – 5 – 3 – 8',   desc: 'Leap to B first, then G#. The leading tone appears after the 5th.' },
-      { id: '1-3-5-3',   notes: [0,1,2,1], label: '1 – 3 – 5 – 3',   desc: 'Rocking pattern landing on G# twice — reinforces the tension.' },
-      { id: '1-5-8-5',   notes: [0,2,3,2], label: '1 – 5 – 8 – 5',   desc: 'Open rolling pattern on V. Omits G# — less tension, more neutral.' },
-      { id: '1-5-10',    notes: [0,1,2],   label: '1 – 5 – 10',       desc: 'Wide spread voicing of the dominant. Very effective before resolving to i.', spread: true },
-    ],
+    noteNamesTenth: ['E','G#','B','E\'','G#\''],
+    patterns: {
+      basic: [
+        { id:'1-5-1',     notes:[0,2,0],         label:'1 – 5 – 1',         desc:'E and B alternating. The open fifth without G# — stable but with latent tension from the harmonic context.' },
+        { id:'1-3-5',     notes:[0,1,2],         label:'1 – 3 – 5',         desc:'E G# B ascending. G# announces itself immediately — the leading tone is unmistakably present.' },
+        { id:'1-3-1-5-1', notes:[0,1,0,2,0],     label:'1 – 3 – 1 – 5 – 1', desc:'G# appears twice, anchored by E. The repeated G# intensifies the pull toward A.' },
+        { id:'1-2-3-5',   notes:[0,1,1,2],       label:'1 – 2 – 3 – 5',     desc:'F# is the passing tone here. In the dominant context this stepwise motion into G# feels particularly tense.', hasPassing: true },
+        { id:'1-3-5-3',   notes:[0,1,2,1],       label:'1 – 3 – 5 – 3',     desc:'Landing on G# twice. The leading tone as the recurring note — very effective for building tension before resolving to i.' },
+      ],
+      intermediate: [
+        { id:'1-3-5-8',     notes:[0,1,2,3],       label:'1 – 3 – 5 – 8',     desc:'E G# B E ascending. G# in the middle of the run — the tension is embedded in the pattern.' },
+        { id:'1-5-3-8',     notes:[0,2,1,3],       label:'1 – 5 – 3 – 8',     desc:'Leap to B first, then G# arrives. The leading tone appears after the fifth — slightly delayed tension.' },
+        { id:'1-5-8-5',     notes:[0,2,3,2],       label:'1 – 5 – 8 – 5',     desc:'Open rolling pattern. Omits G# — less tension, more neutral dominant sound.' },
+        { id:'1-3-5-8-5-3', notes:[0,1,2,3,2,1],   label:'1 – 3 – 5 – 8 – 5 – 3', desc:'Full wave on the dominant. G# appears twice — on the way up and the way down. Maximum leading tone exposure.' },
+        { id:'1-5-1-3-5-8', notes:[0,2,0,1,2,3],   label:'1 – 5 – 1 – 3 – 5 – 8', desc:'Building with E as anchor before G# arrives. The leading tone feels like an arrival point rather than a departure.' },
+      ],
+      advanced: [
+        { id:'1-5-10',        notes:[0,1,2],         label:'1 – 5 – 10',         desc:'Spread dominant voicing. G# at the top — the leading tone in the high register creates strong upward pull.', spread: true },
+        { id:'1-3-5-8-10',    notes:[0,1,2,3,4],     label:'1 – 3 – 5 – 8 – 10', desc:'Full run to the tenth on the dominant. G# appears twice — in the middle and at the peak. Technically demanding.', tenth: true },
+        { id:'8-5-3-1',       notes:[3,2,1,0],       label:'8 – 5 – 3 – 1',      desc:'Descending from the octave. G# arrives on the way down — an unusual way to hear the leading tone.' },
+        { id:'1-5-8-5-3-1',   notes:[0,2,3,2,1,0],   label:'1 – 5 – 8 – 5 – 3 – 1', desc:'Full arch through fifth. G# arrives on the descent — the tension builds then releases as you return to E.' },
+        { id:'1-3-5-3-1-5-8', notes:[0,1,2,1,0,2,3], label:'1 – 3 – 5 – 3 – 1 – 5 – 8', desc:'Compound pattern on the dominant. G# appears three times — the leading tone saturates the phrase before resolving.' },
+      ],
+    },
   },
 };
 
 
-let arpeggioState = { mode: 'major', pattern: null, step: -1, playing: false };
+// Diatonic chords per arpeggio mode — noteNames: [root, third, fifth, octave, tenth]
+const ARPEGGIO_CHORDS = {
+  major: [
+    { roman:'I',    name:'C Major',      quality:'major', noteNames:['C','E','G','C\''], noteNamesSpread:['C','G','E\''], noteNamesTenth:['C','E','G','C\'','E\''] },
+    { roman:'ii',   name:'D Minor',      quality:'minor', noteNames:['D','F','A','D\''], noteNamesSpread:['D','A','F\''], noteNamesTenth:['D','F','A','D\'','F\''] },
+    { roman:'iii',  name:'E Minor',      quality:'minor', noteNames:['E','G','B','E\''], noteNamesSpread:['E','B','G\''], noteNamesTenth:['E','G','B','E\'','G\''] },
+    { roman:'IV',   name:'F Major',      quality:'major', noteNames:['F','A','C','F\''], noteNamesSpread:['F','C','A\''], noteNamesTenth:['F','A','C','F\'','A\''] },
+    { roman:'V',    name:'G Major',      quality:'major', noteNames:['G','B','D','G\''], noteNamesSpread:['G','D','B\''], noteNamesTenth:['G','B','D','G\'','B\''] },
+    { roman:'vi',   name:'A Minor',      quality:'minor', noteNames:['A','C','E','A\''], noteNamesSpread:['A','E','C\''], noteNamesTenth:['A','C','E','A\'','C\''] },
+    { roman:'vii°', name:'B Dim',        quality:'dim',   noteNames:['B','D','F','B\''], noteNamesSpread:['B','F','D\''], noteNamesTenth:['B','D','F','B\'','D\''] },
+  ],
+  natural: [
+    { roman:'i',    name:'A Minor',      quality:'minor', noteNames:['A','C','E','A\''], noteNamesSpread:['A','E','C\''], noteNamesTenth:['A','C','E','A\'','C\''] },
+    { roman:'ii°',  name:'B Dim',        quality:'dim',   noteNames:['B','D','F','B\''], noteNamesSpread:['B','F','D\''], noteNamesTenth:['B','D','F','B\'','D\''] },
+    { roman:'III',  name:'C Major',      quality:'major', noteNames:['C','E','G','C\''], noteNamesSpread:['C','G','E\''], noteNamesTenth:['C','E','G','C\'','E\''] },
+    { roman:'iv',   name:'D Minor',      quality:'minor', noteNames:['D','F','A','D\''], noteNamesSpread:['D','A','F\''], noteNamesTenth:['D','F','A','D\'','F\''] },
+    { roman:'v',    name:'E Minor',      quality:'minor', noteNames:['E','G','B','E\''], noteNamesSpread:['E','B','G\''], noteNamesTenth:['E','G','B','E\'','G\''] },
+    { roman:'VI',   name:'F Major',      quality:'major', noteNames:['F','A','C','F\''], noteNamesSpread:['F','C','A\''], noteNamesTenth:['F','A','C','F\'','A\''] },
+    { roman:'VII',  name:'G Major',      quality:'major', noteNames:['G','B','D','G\''], noteNamesSpread:['G','D','B\''], noteNamesTenth:['G','B','D','G\'','B\''] },
+  ],
+  harmonic: [
+    { roman:'i',    name:'A Minor',      quality:'minor', noteNames:['A','C','E','A\''], noteNamesSpread:['A','E','C\''], noteNamesTenth:['A','C','E','A\'','C\''] },
+    { roman:'ii°',  name:'B Dim',        quality:'dim',   noteNames:['B','D','F','B\''], noteNamesSpread:['B','F','D\''], noteNamesTenth:['B','D','F','B\'','D\''] },
+    { roman:'III+', name:'C Aug',        quality:'major', noteNames:['C','E','G#','C\''],noteNamesSpread:['C','G#','E\''],noteNamesTenth:['C','E','G#','C\'','E\''] },
+    { roman:'iv',   name:'D Minor',      quality:'minor', noteNames:['D','F','A','D\''], noteNamesSpread:['D','A','F\''], noteNamesTenth:['D','F','A','D\'','F\''] },
+    { roman:'V',    name:'E Major',      quality:'major', noteNames:['E','G#','B','E\''],noteNamesSpread:['E','B','G#\''],noteNamesTenth:['E','G#','B','E\'','G#\''] },
+    { roman:'VI',   name:'F Major',      quality:'major', noteNames:['F','A','C','F\''], noteNamesSpread:['F','C','A\''], noteNamesTenth:['F','A','C','F\'','A\''] },
+    { roman:'vii°', name:'G# Dim',       quality:'dim',   noteNames:['G#','B','D','G#\''],noteNamesSpread:['G#','D','B\''],noteNamesTenth:['G#','B','D','G#\'','B\''] },
+  ],
+};
+
+let arpeggioState = { mode: 'major', pattern: null, chord: 0, step: -1, playing: false };
 
 function buildArpeggioExplorer() {
   arpeggioState = { mode: 'major', pattern: null, step: -1, playing: false };
@@ -2968,34 +3198,36 @@ function buildArpeggioExplorer() {
       <button class="scale-tab" data-mode="harmonic" onclick="arpSetMode('harmonic')">A Harmonic Minor (V)</button>
     </div>
     <div class="scale-why why-major" id="arpWhy"></div>
-    <div class="explorer-label" style="margin-top:0.8rem">Select a pattern</div>
-    <div id="arpPatternBtns" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:1.1rem;"></div>
+    <div id="arpPatternBtns" style="margin-bottom:1.1rem;"></div>
+    <div class="explorer-label" style="margin-bottom:0.5rem;">Choose a chord to arpeggiate</div>
+    <div id="arpChordBtns" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:1.2rem;"></div>
     <div id="arpNoteRow" style="display:flex;align-items:flex-end;justify-content:center;gap:0.5rem;margin-bottom:1.1rem;min-height:5rem;"></div>
     <div class="chord-info-panel" id="arpInfoPanel">
-      <div class="chord-info-none">Select a pattern above to see the notes and how they move.</div>
+      <div class="chord-info-none">Select a pattern and chord above to see the notes.</div>
     </div>
     <div style="margin-top:0.9rem;display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
       <button class="walk-btn" id="arpWalkBtn" onclick="arpToggleWalk()">▶ Step Through</button>
       <span class="walk-hint" id="arpWalkHint">Tap Step Through then tap each note in order</span>
     </div>
   `;
-  setTimeout(() => { arpUpdateWhy(); arpRenderPatternBtns(); arpRenderNotes(); }, 0);
+  setTimeout(() => { arpUpdateWhy(); arpRenderPatternBtns(); arpRenderChordBtns(); arpRenderNotes(); }, 0);
   return wrap;
 }
 
 function arpCurrentData() { return ARPEGGIO_DATA[arpeggioState.mode]; }
 
 function arpSetMode(mode) {
-  arpeggioState = { mode, pattern: null, step: -1, playing: false };
+  arpeggioState = { mode, pattern: null, chord: 0, step: -1, playing: false };
   document.querySelectorAll('#arpTabs .scale-tab').forEach(t => {
     t.classList.remove('active-major-tab','active-minor-tab','active-harmonic-tab');
     if (t.dataset.mode === mode) t.classList.add(ARPEGGIO_DATA[mode].tabClass);
   });
   arpUpdateWhy();
   arpRenderPatternBtns();
+  arpRenderChordBtns();
   arpRenderNotes();
   const info = document.getElementById('arpInfoPanel');
-  if (info) info.innerHTML = `<div class="chord-info-none">Select a pattern above to see the notes and how they move.</div>`;
+  if (info) info.innerHTML = `<div class="chord-info-none">Select a pattern and chord to see the notes.</div>`;
   const wb = document.getElementById('arpWalkBtn');
   if (wb) { wb.classList.remove('walk-active'); wb.textContent = '▶ Step Through'; }
 }
@@ -3013,12 +3245,28 @@ function arpRenderPatternBtns() {
   if (!row) return;
   const d = arpCurrentData();
   row.innerHTML = '';
-  d.patterns.forEach(p => {
-    const btn = document.createElement('button');
-    btn.className = 'ext-btn' + (arpeggioState.pattern === p.id ? ' active' : '');
-    btn.textContent = p.label;
-    btn.onclick = () => arpSelectPattern(p.id);
-    row.appendChild(btn);
+
+  ARPEGGIO_TIERS.forEach(tier => {
+    const patterns = d.patterns[tier];
+    if (!patterns || !patterns.length) return;
+
+    // Tier label
+    const label = document.createElement('div');
+    label.style.cssText = 'font-size:0.65rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-dim);margin-bottom:0.5rem;margin-top:0.9rem;padding-bottom:0.3rem;border-bottom:1px solid var(--border);';
+    label.textContent = ARPEGGIO_TIER_LABELS[tier];
+    row.appendChild(label);
+
+    // Pattern buttons
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.5rem;';
+    patterns.forEach(p => {
+      const btn = document.createElement('button');
+      btn.className = 'ext-btn' + (arpeggioState.pattern === p.id ? ' active' : '');
+      btn.textContent = p.label;
+      btn.onclick = () => arpSelectPattern(p.id);
+      btnRow.appendChild(btn);
+    });
+    row.appendChild(btnRow);
   });
 }
 
@@ -3033,11 +3281,55 @@ function arpSelectPattern(id) {
   arpRenderInfo();
 }
 
+function arpRenderChordBtns() {
+  const row = document.getElementById('arpChordBtns');
+  if (!row) return;
+  const chords = ARPEGGIO_CHORDS[arpeggioState.mode];
+  row.innerHTML = '';
+  chords.forEach((chord, i) => {
+    const isActive = i === arpeggioState.chord;
+    const qColor = chord.quality === 'major' ? 'var(--gold)'
+      : chord.quality === 'minor' ? '#7ab0d8' : '#c07070';
+    const btn = document.createElement('button');
+    btn.className = 'ext-btn';
+    btn.style.cssText = isActive
+      ? `border-color:${qColor};color:${qColor};background:var(--surface2);`
+      : '';
+    btn.innerHTML = `<span style="font-family:'Cormorant Garamond',serif;font-weight:700;">${chord.roman}</span>&nbsp;<span style="opacity:0.7;font-size:0.65rem;">${chord.name}</span>`;
+    btn.onclick = () => {
+      arpeggioState.chord = i;
+      arpeggioState.step = -1;
+      arpeggioState.playing = false;
+      const wb = document.getElementById('arpWalkBtn');
+      if (wb) { wb.classList.remove('walk-active'); wb.textContent = '▶ Step Through'; }
+      arpRenderChordBtns();
+      arpRenderNotes();
+      arpRenderInfo();
+    };
+    row.appendChild(btn);
+  });
+}
+
+function arpCurrentChord() {
+  return ARPEGGIO_CHORDS[arpeggioState.mode][arpeggioState.chord];
+}
+
+function arpFindPattern(d, id) {
+  for (const tier of ARPEGGIO_TIERS) {
+    const p = (d.patterns[tier] || []).find(p => p.id === id);
+    if (p) return p;
+  }
+  return null;
+}
+
 function arpGetNoteNames() {
   const d = arpCurrentData();
-  const p = d.patterns.find(p => p.id === arpeggioState.pattern);
+  const p = arpFindPattern(d, arpeggioState.pattern);
   if (!p) return [];
-  const allNotes = p.spread ? d.noteNamesSpread : d.noteNames;
+  const chord = arpCurrentChord();
+  const allNotes = p.spread ? chord.noteNamesSpread
+    : p.tenth ? chord.noteNamesTenth
+    : chord.noteNames;
   return p.notes.map(i => allNotes[i]);
 }
 
@@ -3045,9 +3337,10 @@ function arpRenderNotes() {
   const row = document.getElementById('arpNoteRow');
   if (!row) return;
   const d = arpCurrentData();
-  const p = d.patterns.find(p => p.id === arpeggioState.pattern);
-  const qualityColor = d.quality === 'major' ? 'var(--gold)' : '#7ab0d8';
-  const litClass = d.quality === 'major' ? 'lit-major' : 'lit-minor';
+  const p = arpFindPattern(d, arpeggioState.pattern);
+  const chord = arpCurrentChord();
+  const qualityColor = chord.quality === 'major' ? 'var(--gold)' : chord.quality === 'minor' ? '#7ab0d8' : '#c07070';
+  const litClass = chord.quality === 'major' ? 'lit-major' : chord.quality === 'minor' ? 'lit-minor' : 'lit-dim';
 
   if (!p) {
     row.innerHTML = `<div style="color:var(--text-dim);font-size:0.75rem;font-style:italic;text-align:center;width:100%;padding:1rem 0;">Select a pattern to see the notes</div>`;
@@ -3055,16 +3348,21 @@ function arpRenderNotes() {
   }
 
   const names = arpGetNoteNames();
+  // For 1-2-3-5 passing tone patterns, index 1 is the passing tone
+  const passingIdx = p.hasPassing ? 1 : -1;
   row.innerHTML = '';
   names.forEach((name, i) => {
+    const isPassing = i === passingIdx;
     const isActive = arpeggioState.step === i;
     const isWalked = arpeggioState.step > i;
     const noteEl = document.createElement('div');
     noteEl.className = 'se-note';
     noteEl.style.cssText = 'flex:0 0 auto;width:3.5rem;cursor:pointer;';
+    const bubbleExtra = isPassing ? 'border-style:dashed;opacity:0.7;' : '';
+    const labelText = isPassing ? 'pass' : String(i + 1);
     noteEl.innerHTML = `
-      <div style="font-size:0.6rem;color:var(--text-dim);text-align:center;margin-bottom:0.25rem;">${i + 1}</div>
-      <div class="se-bubble ${isActive ? litClass : isWalked ? 'walked' : ''}" style="width:3rem;height:3rem;">${name}</div>
+      <div style="font-size:0.6rem;color:${isPassing ? 'var(--amber)' : 'var(--text-dim)'};text-align:center;margin-bottom:0.25rem;">${labelText}</div>
+      <div class="se-bubble ${isActive ? litClass : isWalked ? 'walked' : ''}" style="width:3rem;height:3rem;${bubbleExtra}">${name}</div>
     `;
     if (arpeggioState.playing) noteEl.onclick = () => arpTapNote(i);
     row.appendChild(noteEl);
@@ -3082,13 +3380,17 @@ function arpRenderInfo() {
   const panel = document.getElementById('arpInfoPanel');
   if (!panel) return;
   const d = arpCurrentData();
-  const p = d.patterns.find(p => p.id === arpeggioState.pattern);
+  const p = arpFindPattern(d, arpeggioState.pattern);
   if (!p) return;
-  const qualityColor = d.quality === 'major' ? 'var(--gold)' : '#7ab0d8';
+  const chord = arpCurrentChord();
+  const qualityColor = chord.quality === 'major' ? 'var(--gold)' : chord.quality === 'minor' ? '#7ab0d8' : '#c07070';
   const names = arpGetNoteNames();
   const pills = names.map(n => `<span style="border-color:${qualityColor};color:${qualityColor};border:1px solid;padding:0.15rem 0.45rem;border-radius:3px;font-family:'Cormorant Garamond',serif;font-size:0.9rem;font-weight:600;margin-right:0.3rem;">${n}</span>`).join('');
   panel.innerHTML = `
-    <div style="font-family:'Cormorant Garamond',serif;font-size:1.1rem;font-weight:700;color:${qualityColor};margin-bottom:0.4rem;">${p.label}</div>
+    <div style="display:flex;align-items:baseline;gap:0.6rem;margin-bottom:0.4rem;flex-wrap:wrap;">
+      <span style="font-family:'Cormorant Garamond',serif;font-size:1.1rem;font-weight:700;color:${qualityColor};">${p.label}</span>
+      <span style="font-family:'Cormorant Garamond',serif;font-size:0.9rem;color:var(--text-dim);">on ${chord.roman} — ${chord.name}</span>
+    </div>
     <div style="margin-bottom:0.5rem;">${pills}</div>
     <div class="chord-info-desc">${p.desc}</div>
   `;
